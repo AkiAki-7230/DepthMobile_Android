@@ -1,5 +1,7 @@
 package com.example.depthmobile
 
+import android.graphics.Bitmap
+import android.os.Debug
 import android.os.SystemClock
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -11,14 +13,15 @@ import kotlin.math.max
 
 /**
  * Converts the camera stream into the depth-model input and produces the coloured
- * depth-contour overlay. This analyzer owns its working buffers, so no bitmap or
- * pixel array is allocated for every camera frame.
+ * depth-contour overlay. The camera bitmap and depth smoothing buffers are reused.
  */
 class DepthAnalyzer(
     private val overlayView: DepthOverlayView,
     private val visualizationStyle: DepthVisualizationStyle = DepthVisualizationStyle(),
     private val obstacleAlerter: ObstacleAlerter,
-    private val undistortCameraInput: Boolean = false
+    private val undistortCameraInput: Boolean = false,
+    useLegacyContours: Boolean = false,
+    private val profileContours: Boolean = false
 ) : ImageAnalysis.Analyzer {
 
     companion object {
@@ -48,6 +51,9 @@ class DepthAnalyzer(
     }
 
     private val framePreprocessor = FramePreprocessor()
+    @Volatile
+    var useLegacyContours = useLegacyContours
+    private var cachedLegacyMode: Boolean? = null
     private var smoothedDepth: FloatArray? = null
     private var lastInferenceAtMs = 0L
     private var lastSmoothedDepthAtMs = 0L
@@ -58,7 +64,10 @@ class DepthAnalyzer(
     private var darkFrameCount = 0
     private var lightRecoveryCount = 0
     private var lowLight = false
-    private var cachedContour = ByteArray(0)
+    private val isodepthLevels = IsodepthLevels.distances()
+    private var cachedContour: ContourFrame? = null
+    private var inputWidth = 0
+    private var inputHeight = 0
     private var analyzedFrameIndex = 0
     private var displayedCenterDistance = Float.NaN
     private var centerDistanceChangedAtMs = 0L
@@ -75,6 +84,12 @@ class DepthAnalyzer(
             val inputBitmap = framePreprocessor.toUprightBitmap(image) ?: run {
                 publishUnavailable("Unable to convert camera frame")
                 return
+            }
+            if (inputBitmap.width != inputWidth || inputBitmap.height != inputHeight) {
+                inputWidth = inputBitmap.width
+                inputHeight = inputBitmap.height
+                cachedContour = null
+                smoothedDepth = null
             }
             val perceptionStatus = updatePerceptionStatus()
             if (undistortCameraInput &&
@@ -100,80 +115,82 @@ class DepthAnalyzer(
             val stableDepth = smoothDepth(depth, inferenceFinishedAtMs)
             val obstacleAlert = obstacleDetector.analyze(stableDepth, perceptionStatus)
             obstacleAlerter.update(obstacleAlert)
-            val renderWidth = DEPTH_WIDTH * visualizationStyle.contourRenderScale
-            val renderHeight = DEPTH_HEIGHT * visualizationStyle.contourRenderScale
-            val expectedContourBytes = renderWidth * renderHeight * 4
-            val refreshContour = cachedContour.size != expectedContourBytes ||
+            val legacyMode = useLegacyContours
+            val refreshContour = cachedContour == null || cachedLegacyMode != legacyMode ||
                 analyzedFrameIndex % CONTOUR_REFRESH_EVERY_FRAMES == 0
-            val rgba = if (refreshContour) {
-                NativeContour.generateContour(
-                    stableDepth,
-                    DEPTH_WIDTH,
-                    DEPTH_HEIGHT,
-                    visualizationStyle.contourLevels,
-                    visualizationStyle.lineOpacity,
-                    visualizationStyle.lineThicknessPx,
-                    visualizationStyle.contourRenderScale,
-                    inputBitmap,
-                    if (visualizationStyle.showStructuralDetails) {
-                        visualizationStyle.structuralDetailOpacity
-                    } else {
-                        0
-                    },
-                    visualizationStyle.maximumStructuralDetails
-                ).also {
-                    if (it.size == expectedContourBytes) cachedContour = it
+            val contourStartedAtMs = SystemClock.elapsedRealtime()
+            if (refreshContour) {
+                cachedContour = if (legacyMode) {
+                    legacyContours(stableDepth, inputBitmap)
+                } else {
+                    // Fit this frame's observations. Per-pixel temporal blending can
+                    // create intermediate depths where a moving foreground just passed.
+                    ContourFrame.Vector.decode(
+                        NativeContour.reconstructIsodepth(
+                            depth, DEPTH_WIDTH, DEPTH_HEIGHT, inputWidth, inputHeight, isodepthLevels
+                        ),
+                        DEPTH_WIDTH,
+                        DEPTH_HEIGHT
+                    )
                 }
-            } else {
-                cachedContour
+                cachedLegacyMode = legacyMode
             }
+            val contours = checkNotNull(cachedContour)
+            val contourFinishedAtMs = SystemClock.elapsedRealtime()
             analyzedFrameIndex++
 
-            if (rgba.size != expectedContourBytes) {
-                android.util.Log.e("DEPTH_ANALYZER", "Unexpected contour buffer size: ${rgba.size}")
-                return
-            }
-
-            val labels = if (visualizationStyle.showDepthLabels) {
-                NativeContour.generateContourLabels(
-                    stableDepth,
-                    DEPTH_WIDTH,
-                    DEPTH_HEIGHT,
-                    visualizationStyle.contourLevels,
-                    visualizationStyle.contourRenderScale
-                )
-            } else {
-                FloatArray(0)
-            }
-
+            val centerDistanceMeters = updateCenterDistance(stableDepth, contourFinishedAtMs)
             val frameFinishedAtMs = SystemClock.elapsedRealtime()
-            val centerDistanceMeters = updateCenterDistance(stableDepth, frameFinishedAtMs)
+            val intervalMs = if (lastCompletedFrameAtMs > 0) frameFinishedAtMs - lastCompletedFrameAtMs else 0
             val depthFps = updateDepthFps(frameFinishedAtMs)
             completedFrameCount++
-            if (completedFrameCount == 1 || completedFrameCount % 30 == 0) {
+            val mode = if (legacyMode) "legacy" else "spline"
+            if (profileContours || (refreshContour && completedFrameCount % 30 == 1)) {
+                val contourMs = if (refreshContour) contourFinishedAtMs - contourStartedAtMs else -1
                 android.util.Log.d(
                     "DEPTH_PERF",
                     "frame=$completedFrameCount inference=${inferenceFinishedAtMs - inferenceStartedAtMs}ms " +
-                        "endToEnd=${frameFinishedAtMs - frameStartedAtMs}ms fps=%.1f".format(depthFps)
+                        "contour=${contourMs}ms mode=$mode " +
+                        "endToEnd=${frameFinishedAtMs - frameStartedAtMs}ms interval=${intervalMs}ms"
                 )
             }
 
             overlayView.updateFrame(
-                rgba,
-                renderWidth,
-                renderHeight,
-                labels,
+                contours,
                 visualizationStyle,
                 depthFps,
                 obstacleAlert,
                 centerDistanceMeters
             )
+            if (profileContours && completedFrameCount % 60 == 0) {
+                android.util.Log.d("DEPTH_PERF", "frame=$completedFrameCount mode=$mode pssKiB=${Debug.getPss()}")
+            }
         } catch (error: Throwable) {
             android.util.Log.e("DEPTH_ANALYZER", "Depth frame processing failed", error)
             publishUnavailable("Depth processing failed")
         } finally {
             image.close()
         }
+    }
+
+    private fun legacyContours(depth: FloatArray, guideBitmap: Bitmap): ContourFrame {
+        val style = visualizationStyle
+        val scale = style.contourRenderScale
+        val rgba = NativeContour.generateContour(
+            depth, DEPTH_WIDTH, DEPTH_HEIGHT, style.contourLevels, style.lineOpacity,
+            style.lineThicknessPx, scale, guideBitmap,
+            if (style.showStructuralDetails) style.structuralDetailOpacity else 0,
+            style.maximumStructuralDetails
+        )
+        val labels = if (style.showDepthLabels) {
+            NativeContour.generateContourLabels(depth, DEPTH_WIDTH, DEPTH_HEIGHT, style.contourLevels, scale)
+        } else {
+            FloatArray(0)
+        }
+        val width = DEPTH_WIDTH * scale
+        val height = DEPTH_HEIGHT * scale
+        check(rgba.size == width * height * 4 && labels.size % 4 == 0)
+        return ContourFrame.Raster(width, height, rgba, labels)
     }
 
     private fun updatePerceptionStatus(): ObstacleAlert.PerceptionStatus {
@@ -195,6 +212,8 @@ class DepthAnalyzer(
 
     private fun publishUnavailable(reason: String) {
         android.util.Log.w("DEPTH_ANALYZER", reason)
+        cachedContour = null
+        smoothedDepth = null
         displayedCenterDistance = Float.NaN
         val unavailable = ObstacleAlert.unavailable()
         obstacleAlerter.update(unavailable)

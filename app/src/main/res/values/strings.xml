@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">DepthMobile</string>
+    <string name="contours_spline">几何等深线</string>
+    <string name="contours_legacy">旧版轮廓</string>
 </resources>

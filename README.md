@@ -8,16 +8,73 @@ DepthMobile 是一个在 Android 端离线运行的单目深度与行人辅助�
 - 相机：CameraX 分析帧优先使用 `384 × 288`，原生层按比例缩放并 LetterBox 到 `384 × 384`。
 - 深度：原生 NCNN 推理输出稠密深度图；Kotlin 层执行时序平滑和异常保护。
 - 避障：检测中央低矮障碍、近距离大面积正面墙体，并评估左/中/右区域用于提示方向。
-- 提示：画面显示深度、等深线、危险区域、距离和 FPS；风险触发时播放滴声，危险级别同时振动。
+- 提示：画面显示米制矢量等深线、危险区域、距离和 FPS；风险触发时播放滴声，危险级别同时振动。
 - 运行：完全离线，当前 APK 仅打包 `arm64-v8a`。
 
 当前构建不再启用 2026-08-19 另一轮实验加入的 `YOLO26s-depth 640`、硬件深度融合和重力三维占用模块。那一版已完整保存在 `recovery_backups/2026-08-24-other-chat-state/`，不会丢失。
+
+## 几何等深线
+
+Android 默认显示 **0.5、1、1.5、2、3、5 米**的等深线。以模型当前帧的有限米制深度作为观测，在有效图像区域内自适应拟合局部逆深度平面。若模型深度可视为相机轴向深度，针孔模型下平面在图像中的逆深度为 `1/Z = a·x + b·y + c`。给定层级 `d`，直接求解 `a·x + b·y + c = 1/d` 与局部矩形的交集，得到亚像素线段。
+
+同层线段通过共享边上的端点、切向一致性和观测深度进行匹配。对每条足够长的关联链，按弧长采样，用最小二乘和控制点二阶差分正则项拟合整条三次 B 样条。开曲线固定首尾，闭曲线使用周期基函数。拟合结果需要同时满足相对原折线最多 2.5 像素的采样偏差和目标深度支持，检查失败时输出关联折线。Android 和 SVG 使用与样条等价的三次 Bézier 分段渲染。程序在每帧独立重建各个层级。
+
+模型不支持的区域、深度突变和没有唯一等值线的常深度平面可能留空。输出包含米制层级、向量曲线和由平面拟合残差得到的分数。Android 用线条透明度表示该分数，障碍预警仍使用独立的深度分析路径。
+
+点按主界面右下角的模式按钮，即可切换几何等深线和旧版轮廓。ADB 冷启动参数仍可用于固定模式。旧模式沿用相对深度和原有输入处理，离线实验提供固定米制阈值的 `findContours` 基线。
+
+```powershell
+adb shell am force-stop com.example.depthmobile
+adb shell am start -n com.example.depthmobile/.MainActivity --es contours legacy
+```
+
+### 离线导出与合成验证
+
+使用支持 C++17 的主机编译器构建与 Android 共用的几何核心。输入文本首行是 `width height`，后续按行提供以空白分隔的米制深度值，用 `nan` 表示无效观测。输入应先移除模型的 LetterBox 填充。输出为 `output_prefix.json` 和 `output_prefix.svg`，坐标以深度图采样格为基准。几何测试覆盖已知平面、曲面、常深度、填充边界和遮挡。
+
+```text
+cmake -S tools/isodepth -B build/isodepth
+cmake --build build/isodepth --config Release
+ctest --test-dir build/isodepth -C Release --output-on-failure
+isodepth_export depth.txt output_prefix 0.5 1 1.5 2 3 5 --method=spline --repeat=5
+```
+
+多配置生成器的可执行文件位于 `build/isodepth/Release`。导出的 JSON 中，`spline` 标记该曲线是否通过整线拟合检查，`reconstruct_ms` 记录每次重建耗时。拟合分数表示局部模型与输入的符合程度。
+
+### 几何对照实验
+
+安装 Python 的 NumPy 和 OpenCV 后，下面的脚本将同一张深度图、米制层级和有效区域送给五组方法。两组传统基线是固定米制阈值的 `findContours` 和 Marching Squares。三组原生消融是 `segments`（独立线段）、`linked`（关联折线）和 `spline`（整线样条，通过检查后输出）。单配置生成器下，可执行文件直接位于 `build/isodepth`。
+
+```powershell
+python tools/isodepth/benchmark.py --exporter build/isodepth/Release/isodepth_export.exe --output build/isodepth-report.json --repeats 5
+```
+
+默认数据包括解析斜面、曲面、遮挡、深度突变、缺失观测和固定视点加噪序列。脚本输出对称 Chamfer、真值到预测的平均距离（MCD）、容差内精确率和召回率、多余片段、缺失连通分量、闭环数量误差、相邻已配准帧的 Chamfer，以及原生拟合实际通过的次数。双向距离在任一边为空时留空，缺失和误检仍计入分量统计。原生拟合分数另用十等宽分箱计算 ECE 和 Brier 分数。事件定义为一条预测曲线至少 90% 的采样点落在真值容差内，默认容差 2 像素。
+
+可通过 `--baselines-only` 只运行两组传统基线。接入独立真值时，用 `--manifest cases.json` 指定 JSON 数组。每条记录提供 `scene`、`frame`、`depth`（二维米制 NPY）和 `truth`（JSON，键为米制层级，值为由 `[x,y]` 折线组成的数组，闭环重复首点）。文件路径相对于清单。仅在帧已配准时设置 `registered_sequence`，用于帧间比较。选填 `axial_depth` 和 `ray_range` 两份与预测同网格的独立真值 NPY，脚本会在共有的有效样本上分别计算米制 MAE、AbsRel 和 δ1，供核对模型的深度定义与尺度。
+
+两组传统基线的主机耗时包含 Python 实现开销。原生重建耗时由 C++ 导出器计时，手机端性能使用下述真机采集。
+
+### Android 真机性能采集
+
+使用新构建的调试 APK，固定手机、场景和模式分别采样。性能记录包括推理和轮廓更新延迟、渲染前的端到端延迟、处理帧率，以及每 60 帧采样一次的进程 PSS。统计中的最大 PSS 是采样值的最大值。
+
+```powershell
+adb shell am force-stop com.example.depthmobile
+adb shell am start -n com.example.depthmobile/.MainActivity --ez profile_contours true
+# 相机开始稳定处理后持续采集，至少覆盖一次 PSS 采样
+adb logcat -d -s DEPTH_PERF:D | Set-Content -Encoding UTF8 build/depth-perf.log
+python tools/isodepth/mobile_metrics.py build/depth-perf.log --output build/mobile-report.json
+```
+
+旧版模式采集时在启动命令加上 `--es contours legacy`。真实测距、跨设备效果、手机端实时性和安全感知收益以独立真值或真机采集结果为准。
 
 ## 主要代码
 
 | 文件 | 作用 |
 | --- | --- |
 | `app/src/main/cpp/NativeNcnn.cpp` | 加载 YOLO26n-depth、图像预处理和 NCNN 推理 |
+| `app/src/main/cpp/IsodepthGeometry.cpp` | 局部几何建模、米制线段生成、关联和曲线拟合 |
 | `app/src/main/java/com/example/depthmobile/DepthAnalyzer.kt` | 相机帧转换、推理调度、平滑、检测与渲染编排 |
 | `app/src/main/java/com/example/depthmobile/ObstacleDetector.kt` | 低矮障碍、正面墙体和左右通行区域判断 |
 | `app/src/main/java/com/example/depthmobile/ObstacleAlerter.kt` | 滴声、方向音和振动提示 |

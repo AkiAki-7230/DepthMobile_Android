@@ -13,6 +13,14 @@ object NativeContour {
 
     }
 
+    external fun reconstructIsodepth(
+        depth: FloatArray,
+        width: Int,
+        height: Int,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        levelsMeters: FloatArray
+    ): FloatArray
 
     external fun generateContour(
 

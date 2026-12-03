@@ -1,6 +1,16 @@
 package com.example.depthmobile
 
 import java.util.Locale
+import kotlin.math.ln
+
+internal object IsodepthLevels {
+    private val levels = floatArrayOf(0.5f, 1f, 1.5f, 2f, 3f, 5f)
+
+    fun distances() = levels.copyOf()
+
+    fun nearness(meters: Float): Float =
+        (ln(levels.last() / meters) / ln(levels.last() / levels.first())).coerceIn(0f, 1f)
+}
 
 /** Parameters for the depth-contour presentation layer. */
 data class DepthVisualizationStyle(

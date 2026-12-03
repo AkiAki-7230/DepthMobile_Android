@@ -2,6 +2,7 @@ package com.example.depthmobile
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
@@ -29,6 +30,8 @@ class MainActivity : AppCompatActivity() {
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val obstacleAlerter by lazy { ObstacleAlerter(this) }
     private var undistortCameraInput = false
+    private var depthAnalyzer: DepthAnalyzer? = null
+    private var useLegacyContours = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,6 +76,16 @@ class MainActivity : AppCompatActivity() {
 
         previewView = findViewById(R.id.previewView)
         depthOverlay = findViewById(R.id.depthOverlay)
+        useLegacyContours = savedInstanceState?.getBoolean(LEGACY_STATE)
+            ?: (intent.getStringExtra("contours") == "legacy")
+        findViewById<Button>(R.id.btnContourMode).apply {
+            setText(contourModeLabel())
+            setOnClickListener {
+                useLegacyContours = !useLegacyContours
+                depthAnalyzer?.useLegacyContours = useLegacyContours
+                setText(contourModeLabel())
+            }
+        }
         volumeControlStream = AudioManager.STREAM_MUSIC
         depthOverlay.postDelayed({ obstacleAlerter.playStartupCheck() }, 700L)
 
@@ -145,8 +158,11 @@ class MainActivity : AppCompatActivity() {
                                     maximumStructuralDetails = 2
                                 ),
                                 obstacleAlerter = obstacleAlerter,
-                                undistortCameraInput = undistortCameraInput
-                            )
+                                undistortCameraInput = undistortCameraInput,
+                                useLegacyContours = useLegacyContours,
+                                profileContours = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                                    intent.getBooleanExtra("profile_contours", false)
+                            ).also { analyzer -> depthAnalyzer = analyzer }
                         )
                     }
 
@@ -164,7 +180,16 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(LEGACY_STATE, useLegacyContours)
+    }
+
+    private fun contourModeLabel(): Int =
+        if (useLegacyContours) R.string.contours_legacy else R.string.contours_spline
+
     private companion object {
         const val CAMERA_PERMISSION_REQUEST = 100
+        const val LEGACY_STATE = "legacy_contours"
     }
 }

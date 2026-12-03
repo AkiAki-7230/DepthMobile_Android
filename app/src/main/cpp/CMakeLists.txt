@@ -65,9 +65,17 @@ add_library(
 
         NativeContour.cpp
 
+        IsodepthGeometry.cpp
+
+        IsodepthSpline.cpp
+
+        NativeIsodepth.cpp
+
         NativeNcnn.cpp
 
 )
+
+target_compile_features(depth_contour PRIVATE cxx_std_17)
 
 
 

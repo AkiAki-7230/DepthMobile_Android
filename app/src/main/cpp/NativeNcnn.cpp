@@ -1,4 +1,6 @@
-    #include <jni.h>
+    #include "DepthLetterbox.h"
+
+#include <jni.h>
 
     #include <android/log.h>
     #include <android/asset_manager_jni.h>
@@ -308,30 +310,11 @@
                 bitmap
         );
 
-        /*
-         * Match Ultralytics LetterBox preprocessing: preserve the camera aspect ratio,
-         * centre the resized image in a 384x384 canvas, and fill unused pixels with 114.
-         * Keeping the padding in the returned depth map also matches PreviewView's
-         * FILL_CENTER crop, so the contours remain aligned with the camera preview.
-         */
-        const float resizeScale = std::min(
-                static_cast<float>(MODEL_INPUT_WIDTH) / sourceWidth,
-                static_cast<float>(MODEL_INPUT_HEIGHT) / sourceHeight
-        );
-        const int resizedWidth = std::max(
-                1,
-                std::min(
-                        MODEL_INPUT_WIDTH,
-                        static_cast<int>(std::round(sourceWidth * resizeScale))
-                )
-        );
-        const int resizedHeight = std::max(
-                1,
-                std::min(
-                        MODEL_INPUT_HEIGHT,
-                        static_cast<int>(std::round(sourceHeight * resizeScale))
-                )
-        );
+        // Preserve the camera aspect ratio and use the same region in reconstruction.
+        const auto content = depthLetterboxRegion(
+                sourceWidth, sourceHeight, MODEL_INPUT_WIDTH, MODEL_INPUT_HEIGHT);
+        const int resizedWidth = content.right - content.left;
+        const int resizedHeight = content.bottom - content.top;
 
         ncnn::Mat resized =
                 ncnn::Mat::from_pixels_resize(
@@ -358,12 +341,10 @@
             cpuRuntimeConfigured = true;
         }
 
-        const int horizontalPadding = MODEL_INPUT_WIDTH - resizedWidth;
-        const int verticalPadding = MODEL_INPUT_HEIGHT - resizedHeight;
-        const int leftPadding = horizontalPadding / 2;
-        const int rightPadding = horizontalPadding - leftPadding;
-        const int topPadding = verticalPadding / 2;
-        const int bottomPadding = verticalPadding - topPadding;
+        const int leftPadding = content.left;
+        const int rightPadding = MODEL_INPUT_WIDTH - content.right;
+        const int topPadding = content.top;
+        const int bottomPadding = MODEL_INPUT_HEIGHT - content.bottom;
 
         ncnn::Mat input;
         ncnn::copy_make_border(

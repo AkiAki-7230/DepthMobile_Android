@@ -12,7 +12,9 @@ import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.View
+import com.example.depthmobile.ContourFrame
 import com.example.depthmobile.DepthVisualizationStyle
+import com.example.depthmobile.IsodepthLevels
 import com.example.depthmobile.ObstacleAlert
 import java.nio.ByteBuffer
 import java.util.Locale
@@ -30,10 +32,7 @@ class DepthOverlayView @JvmOverloads constructor(
         val depthMeters: Float
     )
     private data class PendingFrame(
-        val rgba: ByteArray,
-        val width: Int,
-        val height: Int,
-        val labels: FloatArray,
+        val contours: ContourFrame,
         val style: DepthVisualizationStyle,
         val depthFps: Float,
         val obstacleAlert: ObstacleAlert,
@@ -43,6 +42,7 @@ class DepthOverlayView @JvmOverloads constructor(
     private val frameLock = Any()
     private var pendingFrame: PendingFrame? = null
     private var updateScheduled = false
+    private var renderedContours: ContourFrame? = null
     private var contourBitmap: Bitmap? = null
     private var depthLabels: List<DepthLabel> = emptyList()
     private var visualizationStyle = DepthVisualizationStyle()
@@ -53,6 +53,11 @@ class DepthOverlayView @JvmOverloads constructor(
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         isDither = true
+    }
+    private val curvePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
     private val dimPaint = Paint().apply { color = Color.argb(24, 0, 0, 0) }
     private val legendPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -148,21 +153,16 @@ class DepthOverlayView @JvmOverloads constructor(
     }
 
     /** Called on CameraX's worker thread; only the newest result is committed on the UI thread. */
-    fun updateFrame(
-        rgba: ByteArray,
-        width: Int,
-        height: Int,
-        labels: FloatArray,
+    internal fun updateFrame(
+        contours: ContourFrame,
         style: DepthVisualizationStyle,
         depthFps: Float,
         obstacleAlert: ObstacleAlert,
         centerDistanceMeters: Float
     ) {
-        if (width <= 0 || height <= 0 || rgba.size != width * height * 4 || labels.size % 4 != 0) return
-
         synchronized(frameLock) {
             pendingFrame = PendingFrame(
-                rgba, width, height, labels, style, depthFps, obstacleAlert, centerDistanceMeters
+                contours, style, depthFps, obstacleAlert, centerDistanceMeters
             )
             if (!updateScheduled) {
                 updateScheduled = true
@@ -194,18 +194,29 @@ class DepthOverlayView @JvmOverloads constructor(
             pendingFrame.also { pendingFrame = null }
         } ?: return
 
-        val bitmap = contourBitmap
-            ?.takeIf { it.width == frame.width && it.height == frame.height }
-            ?: Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888).also {
-                it.setHasAlpha(true)
-                contourBitmap = it
+        val contours = frame.contours
+        if (contours !== renderedContours) {
+            depthLabels = when (contours) {
+                is ContourFrame.Raster -> {
+                    val bitmap = contourBitmap
+                        ?.takeIf { it.width == contours.width && it.height == contours.height }
+                        ?: Bitmap.createBitmap(contours.width, contours.height, Bitmap.Config.ARGB_8888).also {
+                            it.setHasAlpha(true)
+                            contourBitmap = it
+                        }
+                    bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(contours.rgba))
+                    contours.labels.asSequence().chunked(4)
+                        .map { DepthLabel(it[0], it[1], it[2], it[3]) }.toList()
+                }
+                is ContourFrame.Vector -> {
+                    contours.curves.groupBy { it.meters }.values.map { levelCurves ->
+                        val curve = levelCurves.maxBy { it.length * it.confidence }
+                        DepthLabel(curve.labelX, curve.labelY, IsodepthLevels.nearness(curve.meters), curve.meters)
+                    }
+                }
             }
-
-        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame.rgba))
-        depthLabels = frame.labels.asSequence()
-            .chunked(4)
-            .map { DepthLabel(it[0], it[1], it[2], it[3]) }
-            .toList()
+            renderedContours = contours
+        }
         visualizationStyle = frame.style
         depthFps = frame.depthFps
         obstacleAlert = frame.obstacleAlert
@@ -216,21 +227,53 @@ class DepthOverlayView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val bitmap = contourBitmap ?: return
+        val contours = renderedContours
+        if (contours == null) {
+            if (!obstacleAlert.isReliable) drawPerceptionStatus(canvas)
+            return
+        }
 
         // Match PreviewView's default FILL_CENTER centre-crop behaviour.
-        val scale = maxOf(width.toFloat() / bitmap.width, height.toFloat() / bitmap.height)
-        val drawWidth = bitmap.width * scale
-        val drawHeight = bitmap.height * scale
+        val scale = maxOf(width.toFloat() / contours.width, height.toFloat() / contours.height)
+        if (scale <= 0f) return
+        val drawWidth = contours.width * scale
+        val drawHeight = contours.height * scale
         val left = (width - drawWidth) / 2f
         val top = (height - drawHeight) / 2f
         val destination = RectF(left, top, left + drawWidth, top + drawHeight)
 
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dimPaint)
-        canvas.drawBitmap(bitmap, null, destination, bitmapPaint)
-        drawWalkingZones(canvas, destination)
-        if (visualizationStyle.showDepthLabels) {
-            drawDepthLabels(canvas, destination, bitmap.width, bitmap.height)
+        if (obstacleAlert.perceptionStatus != ObstacleAlert.PerceptionStatus.DEPTH_UNAVAILABLE) {
+            when (contours) {
+                is ContourFrame.Raster -> contourBitmap?.let {
+                    canvas.drawBitmap(it, null, destination, bitmapPaint)
+                }
+                is ContourFrame.Vector -> {
+                    canvas.save()
+                    canvas.translate(left, top)
+                    canvas.scale(scale, scale)
+                    curvePaint.strokeWidth = visualizationStyle.lineThicknessPx.toFloat()
+                    contours.curves.forEach { curve ->
+                        curvePaint.color = contourColor(IsodepthLevels.nearness(curve.meters))
+                        val opacity = 0.35f + 0.65f * curve.confidence.coerceIn(0f, 1f)
+                        curvePaint.alpha = (visualizationStyle.lineOpacity * opacity).toInt()
+                        canvas.drawPath(curve.path, curvePaint)
+                    }
+                    canvas.restore()
+                }
+            }
+            val zones = if (contours is ContourFrame.Vector) {
+                val modelLeft = left - ((contours.modelWidth - contours.width) / 2) * scale
+                val modelTop = top - ((contours.modelHeight - contours.height) / 2) * scale
+                RectF(modelLeft, modelTop, modelLeft + contours.modelWidth * scale,
+                      modelTop + contours.modelHeight * scale)
+            } else {
+                destination
+            }
+            drawWalkingZones(canvas, zones)
+            if (visualizationStyle.showDepthLabels) {
+                drawDepthLabels(canvas, destination, contours.width, contours.height)
+            }
         }
         drawDepthLegend(canvas)
         if (obstacleAlert.isReliable) {
@@ -292,8 +335,8 @@ class DepthOverlayView @JvmOverloads constructor(
             val text = visualizationStyle.formatLabel(label.depthMeters)
             val textWidth = annotationTextPaint.measureText(text)
             val textHeight = annotationTextPaint.fontMetrics.run { bottom - top }
-            val bubbleLeft = (pointX + dp(10f)).coerceIn(margin, width - textWidth - dp(16f))
-            val bubbleBottom = (pointY - dp(7f)).coerceIn(textHeight + margin, height - margin)
+            val bubbleLeft = (pointX + dp(10f)).coerceIn(margin, (width - textWidth - dp(16f)).coerceAtLeast(margin))
+            val bubbleBottom = (pointY - dp(7f)).coerceIn(textHeight + margin, (height - margin).coerceAtLeast(textHeight + margin))
             val bubble = RectF(
                 bubbleLeft - dp(5f),
                 bubbleBottom - textHeight - dp(4f),
