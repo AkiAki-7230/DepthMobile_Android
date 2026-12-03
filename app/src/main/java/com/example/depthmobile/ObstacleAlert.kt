@@ -3,9 +3,6 @@ package com.example.depthmobile
 /** A conservative, screen-aligned walking-assistance result. */
 data class ObstacleAlert(
     val level: Level,
-    /** 0..1 relative nearness score. It must not be presented as an absolute distance. */
-    val proximity: Float = 0f,
-    val confidence: Float = 0f,
     val hazardDirection: Direction = Direction.CENTER,
     val guidance: Guidance = Guidance.STRAIGHT,
     val leftRisk: Float = 0f,
@@ -23,9 +20,7 @@ data class ObstacleAlert(
     }
 
     enum class Direction {
-        LEFT,
         CENTER,
-        RIGHT,
         WIDE
     }
 

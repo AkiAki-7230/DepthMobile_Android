@@ -56,9 +56,6 @@ add_library(
         depth_contour
 
         SHARED
-
-        depth_contour.cpp
-
         CameraGeometry.cpp
 
         NativeCalibration.cpp

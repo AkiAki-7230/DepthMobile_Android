@@ -128,8 +128,6 @@ class ObstacleDetector(
 
         return ObstacleAlert(
             level = level,
-            proximity = centerRisk,
-            confidence = maxOf(center.occupiedFraction, lowObstacleFraction).coerceIn(0f, 1f),
             hazardDirection = if (centralPathBlocked && left.blocked && right.blocked) {
                 ObstacleAlert.Direction.WIDE
             } else {

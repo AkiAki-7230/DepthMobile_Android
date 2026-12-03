@@ -33,3 +33,6 @@ sdk/etc/
 # ---- OpenCV 测试程序与生成文档（构建不需要）----
 sdk/native/bin/
 sdk/java/javadoc/
+
+# 标定工具运行产物
+depth_calibration_result.properties

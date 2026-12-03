@@ -437,9 +437,7 @@ class DepthOverlayView @JvmOverloads constructor(
         val danger = obstacleAlert.level == ObstacleAlert.Level.DANGER
         val color = if (danger) Color.rgb(255, 59, 48) else Color.rgb(255, 149, 0)
         val position = when (obstacleAlert.hazardDirection) {
-            ObstacleAlert.Direction.LEFT -> "左侧障碍"
             ObstacleAlert.Direction.CENTER -> "前方障碍"
-            ObstacleAlert.Direction.RIGHT -> "右侧障碍"
             ObstacleAlert.Direction.WIDE -> "多侧障碍"
         }
         val text = if (danger) "危险 · $position" else "注意 · $position"

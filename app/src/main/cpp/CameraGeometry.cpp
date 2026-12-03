@@ -1,6 +1,5 @@
 #include "CameraGeometry.h"
 
-#include <algorithm>
 #include <cmath>
 #include <vector>
 

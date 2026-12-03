@@ -1,8 +1,6 @@
 #include <jni.h>
 #include <android/bitmap.h>
 
-#include <algorithm>
-
 #include "CameraGeometry.h"
 
 extern "C"
