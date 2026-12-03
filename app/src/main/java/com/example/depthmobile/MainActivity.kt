@@ -9,7 +9,10 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.util.Size
+import android.view.Gravity
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -21,6 +24,7 @@ import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.example.depthmobile.view.DepthOverlayView
+import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -32,6 +36,7 @@ class MainActivity : AppCompatActivity() {
     private var undistortCameraInput = false
     private var depthAnalyzer: DepthAnalyzer? = null
     private var useLegacyContours = false
+    private var contourCapture: ContourCapture? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,11 +84,43 @@ class MainActivity : AppCompatActivity() {
         useLegacyContours = savedInstanceState?.getBoolean(LEGACY_STATE)
             ?: (intent.getStringExtra("contours") == "legacy")
         findViewById<Button>(R.id.btnContourMode).apply {
-            setText(contourModeLabel())
+            text = contourModeLabel()
             setOnClickListener {
                 useLegacyContours = !useLegacyContours
                 depthAnalyzer?.useLegacyContours = useLegacyContours
-                setText(contourModeLabel())
+                text = contourModeLabel()
+            }
+        }
+        val debug = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val captureDirectory = if (debug) getExternalFilesDir(null) else null
+        if (captureDirectory != null) {
+            val capture = ContourCapture(File(captureDirectory, "isodepth-captures")) { message ->
+                runOnUiThread { if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+            }
+            contourCapture = capture
+            val density = resources.displayMetrics.density
+            val button = Button(this).apply {
+                text = "采集 20 帧"
+                elevation = 4 * density
+                setOnClickListener { capture.request() }
+            }
+            val layout = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START
+            ).apply {
+                marginStart = (16 * density + 0.5f).toInt()
+                bottomMargin = marginStart
+            }
+            (depthOverlay.parent as FrameLayout).addView(button, layout)
+            if (intent.getBooleanExtra("capture_contours", false) && savedInstanceState == null) capture.request()
+            val validationId = intent.getStringExtra("validate_contours")
+            if (savedInstanceState == null && validationId?.matches(Regex("[0-9]{13}")) == true) {
+                cameraExecutor.execute {
+                    try {
+                        IsodepthNativeValidation.run(File(captureDirectory, "isodepth-check-$validationId.json"))
+                    } catch (error: Exception) {
+                        Log.e("DEPTH_CONTOUR", "Unable to save validation report", error)
+                    }
+                }
             }
         }
         volumeControlStream = AudioManager.STREAM_MUSIC
@@ -161,7 +198,9 @@ class MainActivity : AppCompatActivity() {
                                 undistortCameraInput = undistortCameraInput,
                                 useLegacyContours = useLegacyContours,
                                 profileContours = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                                    intent.getBooleanExtra("profile_contours", false)
+                                    intent.getBooleanExtra("profile_contours", false),
+                                temporalContours = intent.getStringExtra("contours") != "spline_raw",
+                                capture = contourCapture
                             ).also { analyzer -> depthAnalyzer = analyzer }
                         )
                     }
@@ -185,8 +224,12 @@ class MainActivity : AppCompatActivity() {
         outState.putBoolean(LEGACY_STATE, useLegacyContours)
     }
 
-    private fun contourModeLabel(): Int =
-        if (useLegacyContours) R.string.contours_legacy else R.string.contours_spline
+    private fun contourModeLabel(): CharSequence =
+        when {
+            useLegacyContours -> getText(R.string.contours_legacy)
+            intent.getStringExtra("contours") == "spline_raw" -> "${getText(R.string.contours_spline)} · 无跟踪"
+            else -> getText(R.string.contours_spline)
+        }
 
     private companion object {
         const val CAMERA_PERMISSION_REQUEST = 100

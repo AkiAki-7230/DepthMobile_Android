@@ -17,7 +17,7 @@ DepthMobile 是一个在 Android 端离线运行的单目深度与行人辅助�
 
 Android 默认显示 **0.5、1、1.5、2、3、5 米**的等深线。以模型当前帧的有限米制深度作为观测，在有效图像区域内自适应拟合局部逆深度平面。若模型深度可视为相机轴向深度，针孔模型下平面在图像中的逆深度为 `1/Z = a·x + b·y + c`。给定层级 `d`，直接求解 `a·x + b·y + c = 1/d` 与局部矩形的交集，得到亚像素线段。
 
-同层线段通过共享边上的端点、切向一致性和观测深度进行匹配。对每条足够长的关联链，按弧长采样，用最小二乘和控制点二阶差分正则项拟合整条三次 B 样条。开曲线固定首尾，闭曲线使用周期基函数。拟合结果需要同时满足相对原折线最多 2.5 像素的采样偏差和目标深度支持，检查失败时输出关联折线。Android 和 SVG 使用与样条等价的三次 Bézier 分段渲染。程序在每帧独立重建各个层级。
+同层线段通过共享边上的端点、切向一致性和观测深度进行匹配。对每条足够长的关联链，按弧长采样，用最小二乘和控制点二阶差分正则项拟合整条三次 B 样条。开曲线固定首尾，闭曲线使用周期基函数。拟合结果需要同时满足相对原折线最多 2.5 像素的采样偏差和目标深度支持，检查失败时输出关联折线。Android 和 SVG 使用与样条等价的三次 Bézier 分段渲染。原生重建独立求解各个层级。Android 随后按层级、端点与曲线中点匹配相邻更新中的曲线，分配跟踪 ID。仅当分段结构一致、控制点变动较小且平滑结果仍受当前深度支持时才做控制点 EMA。曲线失配或观测缺失时使用当前帧结果。
 
 模型不支持的区域、深度突变和没有唯一等值线的常深度平面可能留空。输出包含米制层级、向量曲线和由平面拟合残差得到的分数。Android 用线条透明度表示该分数，障碍预警仍使用独立的深度分析路径。
 
@@ -67,7 +67,31 @@ adb logcat -d -s DEPTH_PERF:D | Set-Content -Encoding UTF8 build/depth-perf.log
 python tools/isodepth/mobile_metrics.py build/depth-perf.log --output build/mobile-report.json
 ```
 
-旧版模式采集时在启动命令加上 `--es contours legacy`。真实测距、跨设备效果、手机端实时性和安全感知收益以独立真值或真机采集结果为准。
+默认模式记录为 `tracked`。启动命令加 `--es contours spline_raw` 可测无曲线跟踪版，`--es contours legacy` 可测旧版。也可用下方脚本依次采样。采集数据集时同时运行两套重建并写盘，评估持续运行 FPS 应另外执行 `profile`，期间保持相机和场景固定，不点采集按钮。
+
+### 手机采集与同帧对照
+
+用支持 ARM64 的 Android 手机，开启 USB 调试并授权电脑。以下命令从项目根目录运行，Python 侧使用上面基准实验所需的 NumPy 和 OpenCV。有多个 ADB 设备时，使用 `--serial` 指定手机。`install` 默认优先安装 `build/phone/DepthMobile-capture-debug.apk`，也可通过 `--apk` 指定 Gradle 产出的调试 APK。
+
+```powershell
+python -B tools/isodepth/phone.py install
+python -B tools/isodepth/phone.py validate
+```
+
+`validate` 在手机上调用 APK 自带 JNI 库，检查已知平面、LetterBox 接缝、深度突变、缺失观测和曲面场景，并拉回自检 JSON。允许相机权限后，在取景稳定时点左下角 **采集 20 帧**。看到完成提示后运行下面的命令，脚本拉取最近一次采集并输出 `report.json` 和首帧对照图 `paired-preview.png`。图从左到右分别是旧版、原始样条和带跟踪样条。固定机位且场景静止时加 `--fixed-view`，此时才计算跨帧位移。可用 `--output-root` 按场景保存到不同目录。
+
+```powershell
+python -B tools/isodepth/phone.py pull --fixed-view
+python -B tools/isodepth/phone.py profile --seconds 25
+```
+
+每帧包含小端 `depth.f32`、模型输入 `rgb.jpg`、App 原生旧版生成的 `legacy.rgba` 和 `frame.json`。元数据包含相机时间戳、有效区域、米制层级、方法运行顺序、耗时和两份样条结果。机型和 SDK 版本记录在 `session.json`。采集对照让原版 JNI 和样条 JNI 使用同一份未经时序混合的模型深度，并交替执行顺序。正常显示模式下，旧版仍使用平滑深度。原版的相对深度轮廓适合做同图显示和计时对照。米制层级的精度基线使用离线的固定阈值 `findContours` 与 Marching Squares。
+
+报告还提供相邻米制层的候选对应。它用开放曲线端点、方向与原始深度的单调变化做筛选，只保留双向唯一的匹配。结果用于检查真机数据支持哪些跨层关联，匹配率的分母是较近层的开放曲线数。它尚未用于修改重建结果。
+
+为测量米制误差，可把手机固定、正对一面覆盖画面中央的墙，量取垂直于墙面的镜头到墙距离，再用 `pull --fixed-view --wall-m 2.0` 分析实测为 2.0 米的序列。该选项只在中央区域评估轴向深度。墙面没有跨深度变化时可用于测距，涉及曲线定位的实验需要斜面、墙地交界或其他能独立标注的场景。
+
+如果有配准的独立真值，可用 `analyze --capture-dir <目录> --truth-manifest <文件>`。清单以 `"000"`、`"001"` 等帧目录名为键，各帧可指定 `axial_depth`、`ray_range` 和 `contours`。前两项是与无填充深度网格等尺寸的 `.npy`，后者是以米制层级为键的曲线 JSON，路径相对于清单。报告分别计算深度 MAE、RMSE、AbsRel、δ1，以及曲线误差与置信度可靠性。若需要单独估计几何模块误差，可把独立轴向真值深度和曲线一起送入离线 `benchmark.py`，再与输入为手机预测深度的结果并排比较。
 
 ## 主要代码
 

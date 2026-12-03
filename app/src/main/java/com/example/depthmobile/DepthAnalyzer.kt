@@ -15,13 +15,15 @@ import kotlin.math.max
  * Converts the camera stream into the depth-model input and produces the coloured
  * depth-contour overlay. The camera bitmap and depth smoothing buffers are reused.
  */
-class DepthAnalyzer(
+internal class DepthAnalyzer(
     private val overlayView: DepthOverlayView,
     private val visualizationStyle: DepthVisualizationStyle = DepthVisualizationStyle(),
     private val obstacleAlerter: ObstacleAlerter,
     private val undistortCameraInput: Boolean = false,
     useLegacyContours: Boolean = false,
-    private val profileContours: Boolean = false
+    private val profileContours: Boolean = false,
+    private val temporalContours: Boolean = true,
+    private val capture: ContourCapture? = null
 ) : ImageAnalysis.Analyzer {
 
     companion object {
@@ -65,6 +67,7 @@ class DepthAnalyzer(
     private var lightRecoveryCount = 0
     private var lowLight = false
     private val isodepthLevels = IsodepthLevels.distances()
+    private val curveTracker = CurveTracker()
     private var cachedContour: ContourFrame? = null
     private var inputWidth = 0
     private var inputHeight = 0
@@ -90,12 +93,11 @@ class DepthAnalyzer(
                 inputHeight = inputBitmap.height
                 cachedContour = null
                 smoothedDepth = null
+                curveTracker.reset()
             }
             val perceptionStatus = updatePerceptionStatus()
-            if (undistortCameraInput &&
-                !NativeCalibration.undistortInPlace(inputBitmap) &&
-                !calibrationWarningLogged
-            ) {
+            val undistorted = undistortCameraInput && NativeCalibration.undistortInPlace(inputBitmap)
+            if (undistortCameraInput && !undistorted && !calibrationWarningLogged) {
                 calibrationWarningLogged = true
                 android.util.Log.w(
                     "CAMERA_CALIBRATION",
@@ -116,23 +118,13 @@ class DepthAnalyzer(
             val obstacleAlert = obstacleDetector.analyze(stableDepth, perceptionStatus)
             obstacleAlerter.update(obstacleAlert)
             val legacyMode = useLegacyContours
+            val cameraTimestampNs = image.imageInfo.timestamp
             val refreshContour = cachedContour == null || cachedLegacyMode != legacyMode ||
                 analyzedFrameIndex % CONTOUR_REFRESH_EVERY_FRAMES == 0
             val contourStartedAtMs = SystemClock.elapsedRealtime()
             if (refreshContour) {
-                cachedContour = if (legacyMode) {
-                    legacyContours(stableDepth, inputBitmap)
-                } else {
-                    // Fit this frame's observations. Per-pixel temporal blending can
-                    // create intermediate depths where a moving foreground just passed.
-                    ContourFrame.Vector.decode(
-                        NativeContour.reconstructIsodepth(
-                            depth, DEPTH_WIDTH, DEPTH_HEIGHT, inputWidth, inputHeight, isodepthLevels
-                        ),
-                        DEPTH_WIDTH,
-                        DEPTH_HEIGHT
-                    )
-                }
+                if (cachedLegacyMode != legacyMode) curveTracker.reset()
+                cachedContour = renderContours(legacyMode, depth, stableDepth, inputBitmap, cameraTimestampNs)
                 cachedLegacyMode = legacyMode
             }
             val contours = checkNotNull(cachedContour)
@@ -144,7 +136,11 @@ class DepthAnalyzer(
             val intervalMs = if (lastCompletedFrameAtMs > 0) frameFinishedAtMs - lastCompletedFrameAtMs else 0
             val depthFps = updateDepthFps(frameFinishedAtMs)
             completedFrameCount++
-            val mode = if (legacyMode) "legacy" else "spline"
+            val mode = when {
+                legacyMode -> "legacy"
+                temporalContours -> "tracked"
+                else -> "spline"
+            }
             if (profileContours || (refreshContour && completedFrameCount % 30 == 1)) {
                 val contourMs = if (refreshContour) contourFinishedAtMs - contourStartedAtMs else -1
                 android.util.Log.d(
@@ -165,6 +161,11 @@ class DepthAnalyzer(
             if (profileContours && completedFrameCount % 60 == 0) {
                 android.util.Log.d("DEPTH_PERF", "frame=$completedFrameCount mode=$mode pssKiB=${Debug.getPss()}")
             }
+            capture?.record(
+                inputBitmap, depth, DEPTH_WIDTH, DEPTH_HEIGHT, isodepthLevels, cameraTimestampNs,
+                inferenceFinishedAtMs - inferenceStartedAtMs, undistorted,
+                legacy = { legacyContours(depth, inputBitmap) }, spline = { vectorContours(depth) }
+            )
         } catch (error: Throwable) {
             android.util.Log.e("DEPTH_ANALYZER", "Depth frame processing failed", error)
             publishUnavailable("Depth processing failed")
@@ -173,7 +174,34 @@ class DepthAnalyzer(
         }
     }
 
-    private fun legacyContours(depth: FloatArray, guideBitmap: Bitmap): ContourFrame {
+    private fun vectorContours(depth: FloatArray): VectorContours? = VectorContours.decode(
+        NativeContour.reconstructIsodepth(depth, DEPTH_WIDTH, DEPTH_HEIGHT, inputWidth, inputHeight, isodepthLevels),
+        DEPTH_WIDTH, DEPTH_HEIGHT
+    )
+
+    private fun renderContours(
+        legacyMode: Boolean, depth: FloatArray, stableDepth: FloatArray, bitmap: Bitmap, timestampNs: Long
+    ): ContourFrame {
+        try {
+            if (legacyMode) return legacyContours(stableDepth, bitmap)
+            val raw = checkNotNull(vectorContours(depth))
+            // Track geometry from current observations without temporally blending depth pixels.
+            val geometry = if (temporalContours) curveTracker.update(raw, depth, DEPTH_WIDTH, timestampNs) else raw
+            return ContourFrame.Vector.fromGeometry(geometry, DEPTH_WIDTH, DEPTH_HEIGHT)
+        } catch (error: Throwable) {
+            if (error !is Exception && error !is LinkageError) throw error
+            android.util.Log.e("DEPTH_CONTOUR", "Contour update failed", error)
+            curveTracker.reset()
+            val scale = minOf(DEPTH_WIDTH.toFloat() / inputWidth, DEPTH_HEIGHT.toFloat() / inputHeight)
+            return ContourFrame.Vector(
+                (inputWidth * scale + 0.5f).toInt().coerceAtLeast(1),
+                (inputHeight * scale + 0.5f).toInt().coerceAtLeast(1),
+                DEPTH_WIDTH, DEPTH_HEIGHT, emptyList()
+            )
+        }
+    }
+
+    private fun legacyContours(depth: FloatArray, guideBitmap: Bitmap): ContourFrame.Raster {
         val style = visualizationStyle
         val scale = style.contourRenderScale
         val rgba = NativeContour.generateContour(
@@ -214,6 +242,7 @@ class DepthAnalyzer(
         android.util.Log.w("DEPTH_ANALYZER", reason)
         cachedContour = null
         smoothedDepth = null
+        curveTracker.reset()
         displayedCenterDistance = Float.NaN
         val unavailable = ObstacleAlert.unavailable()
         obstacleAlerter.update(unavailable)

@@ -245,6 +245,7 @@ def depth_metrics(prediction, references):
         ratio = np.maximum(values / target, target / values)
         comparison[kind] = {
             "mae_m": float(absolute.mean()),
+            "rmse_m": float(np.sqrt(np.mean(absolute**2))),
             "abs_rel": float((absolute / target).mean()),
             "delta1": float(np.mean(ratio < 1.25)),
         }
