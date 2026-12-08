@@ -200,6 +200,7 @@ class MainActivity : AppCompatActivity() {
                                 profileContours = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                                     intent.getBooleanExtra("profile_contours", false),
                                 temporalContours = intent.getStringExtra("contours") != "spline_raw",
+                                stabilizeContourDepth = intent.getBooleanExtra("stabilize_contour_depth", false),
                                 capture = contourCapture
                             ).also { analyzer -> depthAnalyzer = analyzer }
                         )

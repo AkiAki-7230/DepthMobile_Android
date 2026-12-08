@@ -48,6 +48,46 @@ class VectorContoursTest {
         assertNotEquals(recovered.id, afterGap.id)
     }
 
+    @Test
+    fun retainsTranslatedCurvesAndCapsSmoothingDisplacement() {
+        for (shift in listOf(30f, 60f)) {
+            val tracker = CurveTracker()
+            val depth = FloatArray(320 * 320) { 2f }
+            val first = tracker.update(largeFrame(line(20f)), depth, 320, 100_000_000).curves.single()
+            val second = tracker.update(largeFrame(line(20f + shift)), depth, 320, 200_000_000).curves.single()
+            assertEquals(first.id, second.id)
+            assertTrue(second.smoothed)
+            assertEquals(20f + shift - 4f, second.points[1], 0.0001f)
+        }
+    }
+
+    @Test
+    fun rejectsFarAndDifferentDepthCurves() {
+        for (candidate in listOf(line(220f), line(20f).copy(meters = 3f))) {
+            val tracker = CurveTracker()
+            val depth = FloatArray(320 * 320) { 2f }
+            val first = tracker.update(largeFrame(line(20f)), depth, 320, 100_000_000).curves.single()
+            val second = tracker.update(largeFrame(candidate), depth, 320, 200_000_000).curves.single()
+            assertNotEquals(first.id, second.id)
+            assertFalse(second.smoothed)
+        }
+    }
+
+    @Test
+    fun retainsLargeTranslationWithoutSmoothingWhenDepthDisagrees() {
+        val tracker = CurveTracker()
+        val depth = FloatArray(320 * 320) { 2f }
+        val first = tracker.update(largeFrame(line(20f)), depth, 320, 100_000_000).curves.single()
+        depth.fill(Float.NaN)
+        depth.fill(2f, 80 * 320, 81 * 320)
+        val second = tracker.update(largeFrame(line(80f)), depth, 320, 200_000_000).curves.single()
+        assertEquals(first.id, second.id)
+        assertEquals("depth_support", second.trackingOutcome)
+        assertFalse(second.smoothed)
+        assertEquals(80f, second.points[1], 0f)
+    }
+
+    private fun largeFrame(curve: VectorCurve) = VectorContours(320, 320, listOf(curve))
     private fun frame(curve: VectorCurve) = VectorContours(20, 20, listOf(curve))
 
     private fun line(y: Float) = VectorCurve(2f, 0.9f, floatArrayOf(2f, y, 5f, y, 8f, y, 11f, y))

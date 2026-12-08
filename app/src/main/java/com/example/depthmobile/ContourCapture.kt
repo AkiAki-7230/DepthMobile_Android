@@ -20,23 +20,35 @@ internal class ContourCapture(private val root: File, private val status: (Strin
     private var lastTimestampNs: Long? = null
     private val tracker = CurveTracker()
 
+    val isRequested: Boolean get() = requested.get()
+
     fun request() = requested.compareAndSet(false, true)
 
     fun record(
         bitmap: Bitmap, depth: FloatArray, width: Int, height: Int, levels: FloatArray,
         timestampNs: Long, inferenceMs: Long, undistorted: Boolean,
-        legacy: () -> ContourFrame.Raster, spline: () -> VectorContours?
+        legacy: () -> ContourFrame.Raster, spline: () -> VectorContours?,
+        stabilized: ContourDepthStabilizer.Result?, depthFilterMs: Double,
+        gatedSpline: (FloatArray) -> VectorContours?
     ) {
-        if (!requested.get() || lastTimestampNs?.let { timestampNs - it in 0 until INTERVAL_NS } == true) return
+        if (stabilized == null || !isRequested ||
+            lastTimestampNs?.let { timestampNs - it in 0 until INTERVAL_NS } == true) return
         try {
             val destination = session ?: createSession()
-            val order = if (frame % 2 == 0) arrayOf("legacy", "spline") else arrayOf("spline", "legacy")
+            val methods = listOf("legacy", "spline", "spline_gated_depth")
+            val first = frame % methods.size
+            val order = methods.drop(first) + methods.take(first)
             val durations = JSONObject()
             var raster: ContourFrame.Raster? = null
             var vectors: VectorContours? = null
+            var gatedVectors: VectorContours? = null
             for (method in order) {
                 val started = SystemClock.elapsedRealtimeNanos()
-                if (method == "legacy") raster = legacy() else vectors = spline()
+                when (method) {
+                    "legacy" -> raster = legacy()
+                    "spline" -> vectors = spline()
+                    "spline_gated_depth" -> gatedVectors = gatedSpline(stabilized.depth)
+                }
                 durations.put(method, (SystemClock.elapsedRealtimeNanos() - started) / 1e6)
             }
             val raw = checkNotNull(vectors) { "Spline reconstruction returned no payload" }
@@ -44,12 +56,16 @@ internal class ContourCapture(private val root: File, private val status: (Strin
             val started = SystemClock.elapsedRealtimeNanos()
             val tracked = tracker.update(raw, depth, width, timestampNs)
             durations.put("tracking", (SystemClock.elapsedRealtimeNanos() - started) / 1e6)
+            val gated = checkNotNull(gatedVectors) { "Gated spline reconstruction returned no payload" }
+            durations.put("depth_stabilization", depthFilterMs)
 
             val stem = frame.toString().padStart(3, '0')
             val temporary = File(destination, ".$stem.partial")
             check(temporary.mkdir())
             temporary.resolve("depth.f32").writeBytes(ByteBuffer.allocate(depth.size * 4)
                 .order(ByteOrder.LITTLE_ENDIAN).apply { asFloatBuffer().put(depth) }.array())
+            temporary.resolve("gated_depth.f32").writeBytes(ByteBuffer.allocate(stabilized.depth.size * 4)
+                .order(ByteOrder.LITTLE_ENDIAN).apply { asFloatBuffer().put(stabilized.depth) }.array())
             temporary.resolve("rgb.jpg").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)) }
             temporary.resolve("legacy.rgba").writeBytes(old.rgba)
             val metadata = JSONObject()
@@ -61,7 +77,10 @@ internal class ContourCapture(private val root: File, private val status: (Strin
                 .put("levels_m", JSONArray(levels.toList()))
                 .put("legacy_width", old.width).put("legacy_height", old.height)
                 .put("legacy_labels", JSONArray(old.labels.map { if (it.isFinite()) it else null }))
+                .put("tracking_diagnostics_version", 2)
                 .put("spline", encode(raw)).put("tracked", encode(tracked))
+                .put("depth_gate", stabilized.gate).put("depth_alpha", stabilized.alpha)
+                .put("spline_gated_depth", encode(gated))
             temporary.resolve("frame.json").writeText(metadata.toString())
             check(temporary.renameTo(File(destination, stem)))
             lastTimestampNs = timestampNs
@@ -105,6 +124,7 @@ internal class ContourCapture(private val root: File, private val status: (Strin
     private fun encode(frame: VectorContours) = JSONArray(frame.curves.map { curve ->
         JSONObject().put("meters", curve.meters).put("confidence", curve.confidence)
             .put("points", JSONArray(curve.points.toList())).put("id", curve.id).put("smoothed", curve.smoothed)
+            .put("tracking_outcome", curve.trackingOutcome)
     })
 
     private companion object {

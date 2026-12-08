@@ -142,6 +142,7 @@ def measure(paths, truth, tolerance):
     recall = float(np.mean(reverse <= tolerance)) if reverse.size else float(not len(target))
     assignments = defaultdict(int)
     unmatched = 0
+    merge_candidates = 0
     events = []
     for part in predicted_samples:
         scores = [float(np.mean(nearest(part, t) <= tolerance)) for t in truth_samples]
@@ -150,6 +151,12 @@ def measure(paths, truth, tolerance):
             assignments[scores.index(best)] += 1
         else:
             unmatched += 1
+        if len(truth_samples) > 1:
+            covered_components = sum(
+                np.mean(nearest(target_part, part) <= tolerance) >= 0.5
+                for target_part in truth_samples
+            )
+            merge_candidates += int(covered_components > 1)
         distances = nearest(part, target)
         events.append(bool(distances.size and np.mean(distances <= tolerance) >= 0.9))
     return {
@@ -161,6 +168,7 @@ def measure(paths, truth, tolerance):
         "predicted_components": len(paths),
         "extra_fragments": sum(n - 1 for n in assignments.values()),
         "unmatched_components": unmatched,
+        "merge_candidates": merge_candidates,
         "missing_components": len(truth) - len(assignments),
         "component_count_error": abs(len(paths) - len(truth)),
         "closed_loop_count_error": abs(closed_count(paths) - closed_count(truth)),

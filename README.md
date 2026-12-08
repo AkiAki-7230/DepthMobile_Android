@@ -51,6 +51,8 @@ python tools/isodepth/benchmark.py --exporter build/isodepth/Release/isodepth_ex
 
 默认数据包括解析斜面、曲面、遮挡、深度突变、缺失观测和固定视点加噪序列。脚本输出对称 Chamfer、真值到预测的平均距离（MCD）、容差内精确率和召回率、多余片段、缺失连通分量、闭环数量误差、相邻已配准帧的 Chamfer，以及原生拟合实际通过的次数。双向距离在任一边为空时留空，缺失和误检仍计入分量统计。原生拟合分数另用十等宽分箱计算 ECE 和 Brier 分数。事件定义为一条预测曲线至少 90% 的采样点落在真值容差内，默认容差 2 像素。
 
+对于有多个真值连通分量的深度层，`merge_candidates` 统计疑似错连的预测曲线。一条预测曲线若在距离容差内覆盖两个或更多真值分量，且对每个分量都覆盖至少一半的采样点，就计作一次。真值分量距离较近时，需结合图像复核候选。
+
 可通过 `--baselines-only` 只运行两组传统基线。接入独立真值时，用 `--manifest cases.json` 指定 JSON 数组。每条记录提供 `scene`、`frame`、`depth`（二维米制 NPY）和 `truth`（JSON，键为米制层级，值为由 `[x,y]` 折线组成的数组，闭环重复首点）。文件路径相对于清单。仅在帧已配准时设置 `registered_sequence`，用于帧间比较。选填 `axial_depth` 和 `ray_range` 两份与预测同网格的独立真值 NPY，脚本会在共有的有效样本上分别计算米制 MAE、AbsRel 和 δ1，供核对模型的深度定义与尺度。
 
 两组传统基线的主机耗时包含 Python 实现开销。原生重建耗时由 C++ 导出器计时，手机端性能使用下述真机采集。
@@ -67,7 +69,7 @@ adb logcat -d -s DEPTH_PERF:D | Set-Content -Encoding UTF8 build/depth-perf.log
 python tools/isodepth/mobile_metrics.py build/depth-perf.log --output build/mobile-report.json
 ```
 
-默认模式记录为 `tracked`。启动命令加 `--es contours spline_raw` 可测无曲线跟踪版，`--es contours legacy` 可测旧版。也可用下方脚本依次采样。采集数据集时同时运行两套重建并写盘，评估持续运行 FPS 应另外执行 `profile`，期间保持相机和场景固定，不点采集按钮。
+默认模式记录为 `tracked`。启动命令加 `--es contours spline_raw` 可测无曲线跟踪版，`--es contours legacy` 可测旧版，`--ez stabilize_contour_depth true` 启用实验深度滤波。也可用下方脚本依次采样前三种现有模式。配对采集会运行多套重建并写盘，评估持续运行 FPS 应另外采样，期间保持相机和场景固定，不点采集按钮。
 
 ### 手机采集与同帧对照
 
@@ -85,13 +87,23 @@ python -B tools/isodepth/phone.py pull --fixed-view
 python -B tools/isodepth/phone.py profile --seconds 25
 ```
 
-每帧包含小端 `depth.f32`、模型输入 `rgb.jpg`、App 原生旧版生成的 `legacy.rgba` 和 `frame.json`。元数据包含相机时间戳、有效区域、米制层级、方法运行顺序、耗时和两份样条结果。机型和 SDK 版本记录在 `session.json`。采集对照让原版 JNI 和样条 JNI 使用同一份未经时序混合的模型深度，并交替执行顺序。正常显示模式下，旧版仍使用平滑深度。原版的相对深度轮廓适合做同图显示和计时对照。米制层级的精度基线使用离线的固定阈值 `findContours` 与 Marching Squares。
+每帧包含小端 `depth.f32`、模型输入 `rgb.jpg`、App 原生旧版生成的 `legacy.rgba` 和 `frame.json`。元数据包含相机时间戳、有效区域、米制层级、方法运行顺序、耗时和样条结果。机型和 SDK 版本记录在 `session.json`。采集对照让原版 JNI 和原始样条 JNI 使用同一份模型深度，各重建方法轮换执行顺序。正常显示模式下，旧版仍使用平滑深度。原版的相对深度轮廓适合做同图显示和计时对照。米制层级的精度基线使用离线的固定阈值 `findContours` 与 Marching Squares。
 
 报告还提供相邻米制层的候选对应。它用开放曲线端点、方向与原始深度的单调变化做筛选，只保留双向唯一的匹配。结果用于检查真机数据支持哪些跨层关联，匹配率的分母是较近层的开放曲线数。它尚未用于修改重建结果。
+
+重新分析既有采集即可生成跟踪诊断。报告的 `tracking_gate_totals` 按当前帧曲线累计各关口结果，首帧不计入。新版采集直接记录手机上的长度、质心和形状筛选结果，历史采集用旧版端点和中点规则复算。两个版本的各关口计数应与接续率和平滑率一起查看。固定机位时，`fixed_view_by_level` 还列出各米制层相邻两帧的曲线数量和点集距离，任一帧该层无曲线时距离为 null。
+
+```powershell
+python -B tools/isodepth/phone_report.py build/phone/<采集目录> --fixed-view --output build/phone/tracking-diagnostics.json
+```
 
 为测量米制误差，可把手机固定、正对一面覆盖画面中央的墙，量取垂直于墙面的镜头到墙距离，再用 `pull --fixed-view --wall-m 2.0` 分析实测为 2.0 米的序列。该选项只在中央区域评估轴向深度。墙面没有跨深度变化时可用于测距，涉及曲线定位的实验需要斜面、墙地交界或其他能独立标注的场景。
 
 如果有配准的独立真值，可用 `analyze --capture-dir <目录> --truth-manifest <文件>`。清单以 `"000"`、`"001"` 等帧目录名为键，各帧可指定 `axial_depth`、`ray_range` 和 `contours`。前两项是与无填充深度网格等尺寸的 `.npy`，后者是以米制层级为键的曲线 JSON，路径相对于清单。报告分别计算深度 MAE、RMSE、AbsRel、δ1，以及曲线误差与置信度可靠性。若需要单独估计几何模块误差，可把独立轴向真值深度和曲线一起送入离线 `benchmark.py`，再与输入为手机预测深度的结果并排比较。
+
+报告的 `independent_truth_coverage` 显示有深度参考和有轮廓参考的帧数。平墙测距只增加深度参考覆盖，轮廓可靠性计算需要独立的轮廓参考。
+
+新版调试采集还会对同一帧运行原始深度和运动门控 EMA 两条样条路径。报告记录 `depth_gate_totals`、`gated_depth_total`（滤波与重建之和）及分层位移统计。采集目录中的 `gated_depth.f32` 保存滤波后的整张深度图。预览对照图最右侧是运动门控版。默认实时界面仍用原始深度。要打开实验预览，可在 ADB 启动命令中加入 `--ez stabilize_contour_depth true`。配合 `--es contours spline_raw` 可关闭曲线跟踪，单独观察输入滤波的作用。运动门控比较相邻帧的亮度图变化，在画面变化、纹理不足或时间戳间隔过大时回到当前深度。
 
 ## 主要代码
 
